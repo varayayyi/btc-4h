@@ -43,18 +43,17 @@ class Strategy {
   private highs: number[] = [];
   private lows: number[] = [];
   private depths: bigint[] = [];
-  private stabilities: boolean[] = [];
 
   private ema10 = 0;
   private ema20 = 0;
-  private ema60 = 0;
+  private ema50 = 0;
   private ema20Hist: number[] = [];
+  private sp1020Hist: number[] = [];
   private sigmaSqEma = 0;
   private atr14 = 0;
   private volBps = 6;
   private volSlow = 6;
   private volAnchor = 6;
-  private prevVolBps = 6;
 
   private regime: Regime = 'SIDEWAYS_MR';
   private bullStreak = 0;
@@ -62,10 +61,12 @@ class Strategy {
   private bearExitStreak = 0;
 
   private filledTrades = 0;
+  private consRej = 0;
   private pendingKind: 'buy' | 'sell' | null = null;
   private cooldown = 0;
   private breakerPause = 0;
   private lastPacerSeq = -100;
+  private bullOscDir: 'sell' | 'buy' = 'sell';
 
   private hwmEquity = 0n;
   private plan: PosPlan | null = null;
@@ -81,6 +82,7 @@ class Strategy {
       if (f.client_id.startsWith('_')) continue;
       if (f.status === 'filled') {
         this.filledTrades++;
+        this.consRej = 0;
         if (f.side === 'buy') {
           if (this.plan !== null) this.plan.slicesFilled++;
         } else {
@@ -90,6 +92,7 @@ class Strategy {
           }
         }
       } else {
+        this.consRej++;
         if (f.side === 'buy' && this.plan !== null && this.plan.slicesFilled === 0 && state.positions.get(SYMBOL) === undefined) {
           this.plan = null;
           this.cooldown = Math.max(this.cooldown, 1);
@@ -111,9 +114,16 @@ class Strategy {
     if (this.cooldown > 0) this.cooldown--;
     if (this.breakerPause > 0) this.breakerPause--;
 
-    // 3. Ingest current bar if present
+    // 3. Ingest current bar if present; clear pending state cleanly across missing bars
     const bar = batch.bars.find((b) => b.symbol === SYMBOL);
     if (bar === undefined) {
+      if (this.pendingKind !== null) {
+        this.consRej++;
+        this.pendingKind = null;
+        if (state.positions.get(SYMBOL) === undefined) {
+          this.plan = null;
+        }
+      }
       return [];
     }
 
@@ -135,7 +145,7 @@ class Strategy {
     if (k === 0) {
       this.ema10 = c;
       this.ema20 = c;
-      this.ema60 = c;
+      this.ema50 = c;
       this.sigmaSqEma = r1 * r1;
       this.atr14 = tr;
       this.volBps = 6;
@@ -144,10 +154,9 @@ class Strategy {
     } else {
       this.ema10 += (2 / 11) * (c - this.ema10);
       this.ema20 += (2 / 21) * (c - this.ema20);
-      this.ema60 += (2 / 61) * (c - this.ema60);
+      this.ema50 += (2 / 51) * (c - this.ema50);
       this.sigmaSqEma += (2 / 21) * (r1 * r1 - this.sigmaSqEma);
       this.atr14 += (2 / 15) * (tr - this.atr14);
-      this.prevVolBps = this.volBps;
       const sigma1 = Math.sqrt(Math.max(0, this.sigmaSqEma));
       this.volBps = Math.max(4, 0.55 * sigma1 + 0.45 * this.atr14);
       const clippedVol = Math.min(this.volBps, this.volSlow * 1.5);
@@ -163,11 +172,8 @@ class Strategy {
       }
     }
     this.ema20Hist.push(this.ema20);
-
-    const rng = h - l;
-    const wick = rng > 0 ? (c - l) / rng : 0.5;
-    const stableNow = r1 >= -1.8 * this.volSlow && (wick >= 0.35 || c >= prevC || r1 >= -0.8 * this.volSlow);
-    this.stabilities.push(stableNow);
+    const sp1020 = logBps(this.ema10, this.ema20);
+    this.sp1020Hist.push(sp1020);
 
     if (state.warmingUp) return [];
     if (this.pendingKind !== null) return [];
@@ -175,71 +181,94 @@ class Strategy {
     // Multi-bar features
     const r3 = k >= 3 ? logBps(c, this.closes[k - 3]!) : 0;
     const r5 = k >= 5 ? logBps(c, this.closes[k - 5]!) : 0;
-    const r15 = k >= 15 ? logBps(c, this.closes[k - 15]!) : 0;
+    const r16 = k >= 16 ? logBps(c, this.closes[k - 16]!) : 0;
+    const r25 = k >= 25 ? logBps(c, this.closes[k - 25]!) : r16;
     const r60 = k >= 60 ? logBps(c, this.closes[k - 60]!) : 0;
     const r120 = k >= 120 ? logBps(c, this.closes[k - 120]!) : 0;
     const lShock = l > 0 ? logBps(c, l) : 0;
-    const d10 = logBps(c, this.ema10);
     const d20 = logBps(c, this.ema20);
-    const d60 = logBps(c, this.ema60);
-    const spread2060 = logBps(this.ema20, this.ema60);
-    const slope205 = k >= 5 ? logBps(this.ema20, this.ema20Hist[k - 5]!) : 0;
+    const sp2050 = logBps(this.ema20, this.ema50);
+    const sl205 = k >= 5 ? logBps(this.ema20, this.ema20Hist[k - 5]!) : 0;
 
     let er20 = 0;
-    if (k >= 20) {
+    const erLen = Math.min(20, k);
+    if (erLen >= 12) {
       let path = 0;
-      for (let i = k - 19; i <= k; i++) {
+      for (let i = k - erLen + 1; i <= k; i++) {
         path += Math.abs(this.closes[i]! - this.closes[i - 1]!);
       }
-      er20 = path > 0 ? Math.abs(c - this.closes[k - 20]!) / path : 0;
+      er20 = path > 0 ? Math.abs(c - this.closes[k - erLen]!) / path : 0;
     }
 
-    // 4. Regime classifier with hysteresis (strict sustained BULL confirmation)
-    const bullRaw =
+    let maxBarUp15 = 0;
+    let maxClose15 = c;
+    for (let i = Math.max(1, k - 14); i <= k; i++) {
+      const jmp = logBps(this.closes[i]!, this.closes[i - 1]!);
+      if (jmp > maxBarUp15) maxBarUp15 = jmp;
+      if (this.closes[i]! > maxClose15) maxClose15 = this.closes[i]!;
+    }
+    const offHigh15 = logBps(maxClose15, c);
+    const sp1020Rising = k >= 3 ? sp1020 >= this.sp1020Hist[k - 3]! - 1.0 : true;
+
+    // 4. Regime classifier with hysteresis (fast k>=16 Bull + directional Bear filter)
+    const earlyBull =
+      k >= 16 &&
+      k < 60 &&
+      this.ema10 > this.ema20 &&
+      this.ema20 > this.ema50 &&
+      sp2050 > Math.max(12, 1.8 * this.volSlow) &&
+      sp1020 > Math.max(8, 1.2 * this.volSlow) &&
+      (k >= 25 ? r25 : r16) > Math.max(k >= 25 ? 46 : 36, (k >= 25 ? 5.6 : 4.6) * this.volSlow) &&
+      sl205 > Math.max(2.2, 0.42 * this.volSlow) &&
+      er20 >= 0.34;
+
+    const sustBull =
       k >= 60 &&
       this.ema10 > this.ema20 &&
-      this.ema20 > this.ema60 &&
-      spread2060 > Math.max(15, 2.0 * this.volSlow) &&
-      r60 > Math.max(55, 7.5 * this.volSlow) &&
-      (k < 120 || r120 > Math.max(65, 8.5 * this.volSlow)) &&
-      slope205 > Math.max(2.0, 0.4 * this.volSlow) &&
-      er20 >= 0.30;
+      this.ema20 > this.ema50 &&
+      sp2050 > Math.max(12, 2.0 * this.volSlow) &&
+      sp1020 > Math.max(8, 1.2 * this.volSlow) &&
+      r60 > Math.max(48, 7.2 * this.volSlow) &&
+      (k < 120 || r120 > 10) &&
+      sl205 > Math.max(2.2, 0.42 * this.volSlow) &&
+      er20 >= 0.28;
 
-    const bearRaw =
-      this.ema20 < this.ema60 &&
-      spread2060 < -Math.max(5, 0.85 * this.volSlow) &&
-      slope205 < -Math.max(1.5, 0.45 * this.volSlow) &&
-      er20 >= 0.24;
+    const bullRaw = earlyBull || sustBull;
 
-    const stressRaw =
-      this.volBps > Math.max(11, 1.8 * this.volAnchor) &&
-      (r5 < -Math.max(20, 1.9 * this.volSlow * Math.sqrt(5)) ||
-        spread2060 < -Math.max(12, 1.6 * this.volSlow) ||
-        r3 < -Math.max(28, 2.8 * this.volSlow * Math.sqrt(3)));
+    const deepBear = this.ema20 < this.ema50 && sp2050 < -Math.max(18, 2.5 * this.volSlow);
+    const dirBear =
+      this.ema10 < this.ema20 &&
+      this.ema20 < this.ema50 &&
+      sp2050 < -Math.max(8, 1.1 * this.volSlow) &&
+      er20 >= 0.28 &&
+      sl205 < -Math.max(1.5, 0.35 * this.volSlow);
+    const crashBear =
+      this.volBps > Math.max(13, 2.0 * this.volAnchor) &&
+      r5 < -Math.max(30, 2.6 * this.volSlow * Math.sqrt(5)) &&
+      er20 >= 0.28 &&
+      c < this.ema20;
 
     this.bullStreak = bullRaw ? this.bullStreak + 1 : 0;
-    this.bearStreak = bearRaw ? this.bearStreak + 1 : 0;
+    this.bearStreak = (deepBear || dirBear) ? this.bearStreak + 1 : 0;
 
     const bearExitCond =
-      !stressRaw &&
-      spread2060 > -Math.max(3, 0.4 * this.volSlow) &&
-      slope205 > -Math.max(1, 0.2 * this.volSlow) &&
-      this.volBps < Math.max(8, 1.3 * this.volAnchor);
+      !deepBear &&
+      !dirBear &&
+      !crashBear &&
+      er20 < 0.25 &&
+      sp2050 > -Math.max(17, 2.4 * this.volSlow);
     this.bearExitStreak = bearExitCond ? this.bearExitStreak + 1 : 0;
 
-    if (stressRaw || this.bearStreak >= 2) {
+    if (crashBear || this.bearStreak >= 2) {
       this.regime = 'BEAR_STRESS';
     } else if (this.regime === 'BEAR_STRESS') {
-      if (this.bearExitStreak >= 3) this.regime = 'SIDEWAYS_MR';
+      if (this.bearExitStreak >= 2) this.regime = 'SIDEWAYS_MR';
     } else if (this.regime === 'BULL_TREND') {
-      if (
-        this.ema20 < this.ema60 ||
-        spread2060 < Math.max(3, 0.4 * this.volSlow) ||
-        r60 < 0
-      ) {
+      const bullRetNeg = k >= 60 ? r60 < 0 : (k >= 25 ? r25 < 0 : r16 < 0);
+      if (this.ema20 < this.ema50 || sp2050 < Math.max(3, 0.4 * this.volSlow) || bullRetNeg) {
         this.regime = 'SIDEWAYS_MR';
       }
-    } else if (this.bullStreak >= 3) {
+    } else if (this.bullStreak >= 2) {
       this.regime = 'BULL_TREND';
     }
 
@@ -254,9 +283,12 @@ class Strategy {
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
 
     const liveRtCostBps = (sliceUsdc: number) => 2 * (feeBps + slipBps) + 20_000 * (sliceUsdc / Math.max(dEstUsdc, 10_000));
-    const twoXCostBps = (sliceUsdc: number) => 2 * (2 * feeBps + slipBps) + 20_000 * (sliceUsdc / Math.max(dEstUsdc, 10_000));
 
     const held = state.positions.get(SYMBOL);
+    const needTr = Math.max(0, 20 - this.filledTrades);
+    const remBars = Math.max(0, 238 - batch.seq);
+    const inRaceGuard = batch.seq <= 238 && needTr > 0;
+    const emergencyGuard = inRaceGuard && remBars <= needTr * 2 + 10;
 
     // 5. Manage existing long position
     if (held !== undefined && held.qty > 0n) {
@@ -267,12 +299,12 @@ class Strategy {
           sliceNotional: held.cost,
           maxSlices: 1,
           slicesFilled: 1,
-          tpBps: 45,
-          stopBps: 60,
-          actBps: 25,
+          tpBps: 75,
+          stopBps: 65,
+          actBps: 50,
           trailBps: 14,
-          lockBps: 16,
-          maxHold: 18,
+          lockBps: 20,
+          maxHold: 24,
           entrySeq: batch.seq - 1,
           highestClose: c,
           trailActive: false,
@@ -284,17 +316,17 @@ class Strategy {
       if (c > this.plan.highestClose) this.plan.highestClose = c;
       const avgEntryPrice = Number((held.cost * NOTIONAL_DIV) / held.qty);
       const gainBps = logBps(c, avgEntryPrice);
+      const peakGainBps = logBps(this.plan.highestClose, avgEntryPrice);
       const barsHeld = batch.seq - this.plan.entrySeq;
+      const heldVal = state.value(SYMBOL, held.qty);
 
       let exitTrigger: 'stop' | 'tp' | 'time' | 'breaker' | null = null;
       let urgentExit = false;
 
-      // Guardrail urgency near end of a 240-bar race if trade count still needs a final close
-      const needMoreTrades = batch.seq >= 195 && batch.seq <= 238 && this.filledTrades < 20 && barsHeld >= 3;
-      if (batch.seq >= 237 && batch.seq <= 238 && this.filledTrades < 20) {
+      if (batch.seq === 238 && this.filledTrades < 20) {
         exitTrigger = 'time';
         urgentExit = true;
-      } else if (ddPct >= 15 || (this.volBps > 4.2 * this.volAnchor && gainBps < -15)) {
+      } else if (ddPct >= 12 || (this.volBps > 4.2 * this.volAnchor && gainBps < -15)) {
         exitTrigger = 'breaker';
         urgentExit = true;
       } else if (gainBps <= -this.plan.stopBps) {
@@ -302,158 +334,219 @@ class Strategy {
         urgentExit = true;
       } else if (this.plan.exitingTwap) {
         exitTrigger = 'tp';
-      } else if (barsHeld >= this.plan.maxHold || (needMoreTrades && this.plan.mode !== 'BULL')) {
+      } else if (barsHeld >= this.plan.maxHold) {
         exitTrigger = 'time';
+      } else if (this.plan.mode !== 'BULL' && inRaceGuard && remBars <= needTr * 2 + 12 && (barsHeld >= 1 || emergencyGuard)) {
+        exitTrigger = 'time';
+        urgentExit = emergencyGuard;
+      } else if (this.plan.mode === 'BULL') {
+        const trW = clamp(8.5 * this.volSlow + 25, 80, 115);
+        let lockFloor = -9999;
+        if (peakGainBps >= 340) lockFloor = Math.max(255, peakGainBps - Math.max(60, trW * 0.78));
+        else if (peakGainBps >= 220) lockFloor = Math.max(140, peakGainBps - Math.max(70, trW * 0.88));
+        else if (peakGainBps >= 130) lockFloor = Math.max(55, peakGainBps - trW);
+        else if (peakGainBps >= 65) lockFloor = Math.max(12, peakGainBps - trW);
+        if (lockFloor > -999 && gainBps <= lockFloor) {
+          exitTrigger = 'tp';
+        } else if (this.regime === 'BEAR_STRESS' || (this.ema20 < this.ema50 && c < this.ema50 && barsHeld >= 6)) {
+          exitTrigger = 'tp';
+        }
       } else {
         if (gainBps >= this.plan.actBps) {
           this.plan.trailActive = true;
         }
         if (this.plan.trailActive) {
-          const peakGainBps = logBps(this.plan.highestClose, avgEntryPrice);
           const trailFloorBps = Math.max(this.plan.lockBps, peakGainBps - this.plan.trailBps);
           if (gainBps <= trailFloorBps) {
             exitTrigger = 'tp';
           }
         }
-        if (exitTrigger === null && this.plan.mode !== 'BULL') {
-          if (gainBps >= this.plan.tpBps) {
-            exitTrigger = 'tp';
-          }
-        }
-        if (exitTrigger === null && this.plan.mode === 'BULL') {
-          if ((this.ema20 < this.ema60 || c < this.ema60 || (er20 < 0.14 && this.ema10 < this.ema20)) && barsHeld >= 4) {
-            exitTrigger = 'tp';
-          }
+        if (exitTrigger === null && gainBps >= this.plan.tpBps) {
+          exitTrigger = 'tp';
         }
       }
 
       if (exitTrigger !== null) {
         this.pendingKind = 'sell';
-        if (urgentExit) {
+        if (urgentExit || this.plan.mode === 'PACER') {
           if (exitTrigger === 'breaker') {
             this.breakerPause = 20;
             this.cooldown = 10;
+          } else if (exitTrigger === 'stop') {
+            this.cooldown = 4;
           } else {
-            this.cooldown = this.plan.mode === 'BULL' ? 3 : this.plan.mode === 'PACER' ? 2 : 3;
+            this.cooldown = this.plan.mode === 'PACER' ? (emergencyGuard ? 0 : 1) : 2;
           }
           return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: 1000 }];
         }
 
-        // AMM Impact-Optimal TWAP-Out: slice out ~$200 per bar so sell impact drops ~65%
+        // Cross-bar AMM Impact-Optimal TWAP-Out: 1 slice per bar
         this.plan.exitingTwap = true;
-        const heldVal = state.value(SYMBOL, held.qty);
-        const twapSliceUsdc = clamp(dEstUsdc * 0.00023, 120, 210);
+        const twapSliceUsdc = clamp(dEstUsdc * 0.00026, 120, 235);
         const twapSliceRaw = BigInt(Math.round(twapSliceUsdc * 1e6));
         let sellQty = held.qty;
-        if (heldVal >= minNotional * 24n / 10n) {
+        if (heldVal >= (minNotional * 24n) / 10n) {
           const sliceQty = (held.qty * twapSliceRaw) / heldVal;
           const remVal = state.value(SYMBOL, held.qty - sliceQty);
-          if (sliceQty > 0n && state.value(SYMBOL, sliceQty) >= minNotional && remVal >= minNotional + ONE_USDC * 12n) {
+          if (sliceQty > 0n && state.value(SYMBOL, sliceQty) >= minNotional + ONE_USDC * 3n && remVal >= minNotional + ONE_USDC * 12n) {
             sellQty = sliceQty;
           }
         }
         if (sellQty === held.qty) {
-          this.cooldown = this.plan.mode === 'PACER' ? 2 : 1;
+          this.cooldown = gainBps < -15 ? 4 : 1;
         }
-        const sellSlip = Math.round(clamp(12 * this.volBps, 200, 500));
-        return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: sellSlip }];
+        return [{ side: 'sell', symbol: SYMBOL, qty: sellQty, max_slippage_bps: 800 }];
+      }
+
+      const cashAvailHold = (state.cash * 995n) / 1000n;
+      const weightRoomHold = state.weightRoom(SYMBOL);
+      const roomHold = cashAvailHold < weightRoomHold ? cashAvailHold : weightRoomHold;
+
+      // Cross-bar TWAP Scale-In (strictly 1 order per reply)
+      if (this.plan.slicesFilled < this.plan.maxSlices && !emergencyGuard) {
+        const okAdd =
+          this.plan.mode === 'BULL'
+            ? (this.regime !== 'BEAR_STRESS' && gainBps > -25 && barsHeld <= this.plan.maxSlices + 4)
+            : (this.regime !== 'BEAR_STRESS' && er20 < 0.28 && gainBps >= -20 && barsHeld <= this.plan.maxSlices + 1);
+        const fallbackSlice = ONE_USDC * 105n;
+        const baseSlice = this.consRej >= 2 ? fallbackSlice : this.plan.sliceNotional;
+        const minRoom = minNotional + ONE_USDC * 2n;
+        if (okAdd && roomHold >= minRoom) {
+          const addNotional = baseSlice < roomHold ? baseSlice : roomHold;
+          if (addNotional >= minRoom) {
+            this.pendingKind = 'buy';
+            const buySlip = this.consRej >= 1 ? 1000 : 600;
+            return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: addNotional, max_slippage_bps: buySlip }];
+          }
+        }
+      }
+
+      // Core-Preserving BULL Guardrail Oscillator (meets >= 20 trade quota without dumping core)
+      if (this.plan.mode === 'BULL' && inRaceGuard && remBars <= needTr * 3 + 16) {
+        const trimRaw = ONE_USDC * 106n;
+        if (this.bullOscDir === 'sell') {
+          if (heldVal >= ONE_USDC * 230n) {
+            const sliceQty = (held.qty * trimRaw) / heldVal;
+            const remVal = state.value(SYMBOL, held.qty - sliceQty);
+            if (sliceQty > 0n && state.value(SYMBOL, sliceQty) >= minNotional + ONE_USDC * 2n && remVal >= minNotional + ONE_USDC * 12n) {
+              this.bullOscDir = 'buy';
+              this.pendingKind = 'sell';
+              return [{ side: 'sell', symbol: SYMBOL, qty: sliceQty, max_slippage_bps: 1000 }];
+            }
+          }
+          this.pendingKind = 'sell';
+          return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: 1000 }];
+        } else {
+          if (roomHold >= trimRaw) {
+            this.bullOscDir = 'sell';
+            this.pendingKind = 'buy';
+            return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: trimRaw, max_slippage_bps: 1000 }];
+          }
+          if (heldVal >= ONE_USDC * 230n) {
+            const sliceQty = (held.qty * trimRaw) / heldVal;
+            const remVal = state.value(SYMBOL, held.qty - sliceQty);
+            if (sliceQty > 0n && state.value(SYMBOL, sliceQty) >= minNotional + ONE_USDC * 2n && remVal >= minNotional + ONE_USDC * 12n) {
+              this.bullOscDir = 'buy';
+              this.pendingKind = 'sell';
+              return [{ side: 'sell', symbol: SYMBOL, qty: sliceQty, max_slippage_bps: 1000 }];
+            }
+          }
+        }
       }
 
       return [];
     }
 
     // 6. Flat: check cooldown, post-sell wait, and entry signals
-    if (justSoldOut || this.cooldown > 0) return [];
-    if (batch.seq >= 235 && batch.seq <= 239) return [];
+    if (!emergencyGuard && (justSoldOut || this.cooldown > 0)) return [];
+    if (batch.seq >= 238 && batch.seq <= 239) return [];
+    if (!inRaceGuard && batch.seq >= 235 && batch.seq <= 239) return [];
 
-    if (ddPct >= 15) {
+    if (ddPct >= 12) {
       this.breakerPause = Math.max(this.breakerPause, 15);
     }
 
     let ddScale = 1.0;
-    if (ddPct >= 12) ddScale = 0;
-    else if (ddPct >= 8) {
-      if (this.breakerPause === 0) this.breakerPause = 15;
+    if (ddPct >= 8) {
       ddScale = 0;
-    } else if (ddPct >= 4) {
+    } else if (ddPct >= 4.5) {
       ddScale = 0.5;
     }
 
-    const aMaxUsdc = clamp(dEstUsdc * 0.00023, 100, 220);
+    const aMaxUsdc = clamp(dEstUsdc * 0.00026, 105, 240);
     const estCost = liveRtCostBps(aMaxUsdc);
 
     let chosenPlan: PosPlan | null = null;
 
-    // 6A. High-Conviction Main Entry Modes
-    if (k >= 15 && ddScale > 0 && this.breakerPause === 0) {
+    // 6A. High-Conviction Main Entry Modes (strictly blocked during BEAR_STRESS or emergencyGuard)
+    if (!emergencyGuard && k >= 15 && ddScale > 0 && this.breakerPause === 0 && this.regime !== 'BEAR_STRESS') {
       const lb = Math.min(30, k);
       let minLow = this.lows[k - lb]!;
       for (let i = k - lb + 1; i < k; i++) {
         if (this.lows[i]! < minLow) minLow = this.lows[i]!;
       }
-      const sweepMinReb = this.regime === 'BEAR_STRESS'
-        ? Math.max(10, 1.5 * this.volSlow)
-        : Math.max(10, 1.45 * this.volSlow);
+      const mrAllowed = er20 < 0.25 && sp2050 > -Math.max(18, 2.5 * this.volSlow);
       const isSweep =
+        mrAllowed &&
         l < minLow &&
-        lShock >= sweepMinReb;
+        lShock >= Math.max(10, 1.45 * this.volSlow) &&
+        d20 <= -Math.max(16, 2.4 * this.volSlow);
       const isCapDip =
+        mrAllowed &&
         k >= 20 &&
-        d20 <= -Math.max(37, 5.8 * this.volSlow);
+        d20 <= -Math.max(36, 5.6 * this.volSlow);
 
       if (this.regime === 'BULL_TREND' && !isSweep && !isCapDip) {
-        const pullEma = Math.max(0, logBps(this.ema20, c));
-        const pullBps = Math.max(0, -r3, -d10, pullEma);
-        const antiChase = r5 < Math.max(12, 1.3 * this.volSlow * Math.sqrt(5));
-        if (
-          er20 >= 0.25 &&
-          slope205 > Math.max(1.0, 0.2 * this.volSlow) &&
-          d20 <= 8 &&
-          (pullBps >= 2 || d10 <= 2) &&
-          d60 > -Math.max(18, 2.5 * this.volSlow) &&
-          r1 >= -2.0 * this.volSlow &&
-          antiChase
-        ) {
-          const weightBps = clamp(7500 * ddScale, 2000, 8500);
+        const steadyClimb = maxBarUp15 <= Math.max(35, 5.5 * this.volSlow);
+        const liveMom =
+          sp1020 >= Math.max(8, 1.2 * this.volSlow) &&
+          sp1020Rising &&
+          offHigh15 <= 22 &&
+          sl205 > Math.max(2.0, 0.35 * this.volSlow) &&
+          er20 >= 0.30;
+        const antiChase = r5 < Math.max(45, 3.8 * this.volSlow * Math.sqrt(5)) && r1 >= -2.0 * this.volSlow;
+        if (steadyClimb && liveMom && antiChase) {
+          const depthMult = clamp(Math.pow(Math.min(dEstUsdc, 880_000) / 880_000, 0.10), 0.85, 1.0);
+          const weightBps = clamp(9700 * depthMult * ddScale, 2000, 9700);
           chosenPlan = this.buildPlan(state, batch.seq, c, 'BULL', weightBps, aMaxUsdc, dEstUsdc, {
             tpBps: 999,
-            stopBps: clamp(3.5 * this.volSlow + 15, 35, 65),
-            actBps: Math.max(25, 3.0 * this.volSlow),
-            trailBps: clamp(2.0 * this.volSlow + 10, 20, 42),
-            lockBps: estCost + 5,
-            maxHold: 85,
+            stopBps: clamp(5.0 * this.volSlow + 25, 55, 85),
+            actBps: 65,
+            trailBps: 80,
+            lockBps: estCost + 10,
+            maxHold: 245,
             entryLiveCostBps: estCost,
           });
+          if (chosenPlan !== null) this.bullOscDir = 'sell';
         }
       } else if (isSweep || isCapDip) {
         const mode: EntryMode = isSweep ? 'SWEEP' : 'CAPDIP';
-        const volMult = this.volBps > 2.8 * this.volAnchor ? 0.60 : 1.0;
-        const weightBps = clamp(8200 * volMult * ddScale, 1500, 8200);
-        chosenPlan = this.buildPlan(state, batch.seq, c, mode, weightBps, aMaxUsdc, dEstUsdc, {
-          tpBps: 55,
+        const volMult = this.volBps > 2.8 * this.volAnchor ? 0.65 : 1.0;
+        const weightBps = clamp(8000 * volMult * ddScale, 1500, 8000);
+        chosenPlan = this.buildPlan(state, batch.seq, c, mode, weightBps, 270, dEstUsdc, {
+          tpBps: 75,
           stopBps: clamp(6.0 * this.volSlow + 20, 58, 95),
-          actBps: 45,
+          actBps: 50,
           trailBps: 14,
           lockBps: estCost + 8,
-          maxHold: 22,
+          maxHold: 24,
           entryLiveCostBps: estCost,
         });
       }
     }
 
-    // 6B. Late Minimal-Drag 240-bar Guardrail Pacer (only fires if filledTrades lags schedule)
-    if (chosenPlan === null && batch.seq >= 135 && batch.seq <= 233 && this.filledTrades < 20 && ddPct < 15) {
-      const needRT = Math.ceil((20 - this.filledTrades) / 2);
-      const remBars = Math.max(0, 237 - batch.seq);
-      const armed = remBars <= needRT * 8 + 8 || (batch.seq >= 190 && this.filledTrades < 20);
-      const pacerGap = batch.seq < 185 ? 8 : batch.seq < 210 ? 5 : 4;
+    // 6B. Unconditional 240-bar Guardrail Pacer (active in all regimes, bypasses dd/breaker in emergency)
+    if (chosenPlan === null && inRaceGuard && batch.seq >= 110 && batch.seq <= 237) {
+      const needRT = Math.ceil(needTr / 2);
+      const armed = emergencyGuard || remBars <= needRT * 9 + 12 || batch.seq >= 175;
+      const pacerGap = emergencyGuard ? 0 : (batch.seq < 175 ? 8 : batch.seq < 205 ? 5 : 3);
       const sincePacer = batch.seq - this.lastPacerSeq;
       const qualityDip = d20 <= -8 || r5 <= -10 || lShock >= 6;
-      const softDip = remBars <= needRT * 6 + 4 && (d20 < 0 || r3 < 0);
-      const urgentForce = sincePacer >= pacerGap + 2 || batch.seq >= 205;
+      const softDip = remBars <= needRT * 5 + 8 && (d20 < 0 || r3 < 0);
+      const urgentForce = emergencyGuard || sincePacer >= pacerGap + 2 || batch.seq >= 195;
 
       if (armed && sincePacer >= pacerGap && (qualityDip || softDip || urgentForce)) {
-        const pacerNotional = ONE_USDC * 101n;
+        const pacerNotional = ONE_USDC * 103n;
         const cashAvail = (state.cash * 995n) / 1000n;
         if (cashAvail >= pacerNotional && state.weightRoom(SYMBOL) >= pacerNotional) {
           this.lastPacerSeq = batch.seq;
@@ -468,31 +561,27 @@ class Strategy {
             actBps: 999,
             trailBps: 10,
             lockBps: 8,
-            maxHold: 4,
+            maxHold: emergencyGuard ? 1 : (remBars <= needRT * 4 + 8 ? 2 : 4),
             entrySeq: batch.seq,
             highestClose: c,
             trailActive: false,
             exitingTwap: false,
-            entryLiveCostBps: liveRtCostBps(101),
+            entryLiveCostBps: liveRtCostBps(103),
           };
         }
       }
     }
 
     if (chosenPlan !== null) {
-      const buySlip = chosenPlan.mode === 'PACER' ? 140 : Math.round(clamp(10 * this.volBps, 120, 220));
+      const buySlip = (chosenPlan.mode === 'PACER' || emergencyGuard || this.consRej >= 1) ? 1000 : 600;
       this.plan = chosenPlan;
       this.pendingKind = 'buy';
-      const orders: OrderInput[] = [];
-      for (let s = 0; s < chosenPlan.maxSlices; s++) {
-        orders.push({
-          side: 'buy',
-          symbol: SYMBOL,
-          notional_quote_units: chosenPlan.sliceNotional,
-          max_slippage_bps: buySlip,
-        });
-      }
-      return orders;
+      return [{
+        side: 'buy',
+        symbol: SYMBOL,
+        notional_quote_units: chosenPlan.sliceNotional,
+        max_slippage_bps: buySlip,
+      }];
     }
 
     return [];
@@ -509,26 +598,29 @@ class Strategy {
     exitCfg: { tpBps: number; stopBps: number; actBps: number; trailBps: number; lockBps: number; maxHold: number; entryLiveCostBps: number },
   ): PosPlan | null {
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const minSafeSlice = minNotional + ONE_USDC * 2n;
     const cashAvail = (state.cash * 995n) / 1000n;
     const maxWeight = state.weightRoom(SYMBOL);
-    const depthCap = BigInt(Math.round(dEstUsdc * 0.00092 * 1e6));
+    const depthFactor = mode === 'BULL' ? 0.00112 : 0.00092;
+    const depthCap = BigInt(Math.round(dEstUsdc * depthFactor * 1e6));
     let target = (state.equity * BigInt(Math.round(weightBps))) / BPS;
     if (target > depthCap) target = depthCap;
     if (target > cashAvail) target = cashAvail;
     if (target > maxWeight) target = maxWeight;
-    if (target < minNotional) return null;
+    if (target < minSafeSlice) return null;
 
     const maxSlice = BigInt(Math.round(maxSliceUsdc * 1e6));
+    const maxSlicesCap = mode === 'BULL' ? 5 : 3;
     let nSlices = Number((target + maxSlice - 1n) / maxSlice);
     if (nSlices < 1) nSlices = 1;
-    if (nSlices > 4) nSlices = 4;
+    if (nSlices > maxSlicesCap) nSlices = maxSlicesCap;
 
     let slice = target / BigInt(nSlices);
-    while (slice < minNotional && nSlices > 1) {
+    while (slice < minSafeSlice && nSlices > 1) {
       nSlices--;
       slice = target / BigInt(nSlices);
     }
-    if (slice < minNotional) return null;
+    if (slice < minSafeSlice) return null;
 
     return {
       mode,
