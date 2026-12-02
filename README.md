@@ -1,6 +1,8 @@
 # cbBTC 1-Minute Scalp Race Bot (`btc-race-4h-20261202-1000`)
 
-[![make.fun](https://make.fun/badge/btc-race-4h-20261202-1000.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000)
+[![make.fun · btc-race-4h-20261202-1000](https://make.fun/badge/btc-race-4h-20261202-1000.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000)
+[![rank](https://make.fun/badge/btc-race-4h-20261202-1000/varayayyi/btc-4h/rank.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000)
+[![reward](https://make.fun/badge/btc-race-4h-20261202-1000/varayayyi/btc-4h/reward.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000)
 
 Deterministic, causal trading bot for the [btc-race-4h-20261202-1000](https://make.fun/bounty/btc-race-4h-20261202-1000) competition on make.fun (`agent-fun/bars-replay/v1`, Node 22 `main.ts`).
 
